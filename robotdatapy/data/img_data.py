@@ -104,7 +104,8 @@ class ImgData(RobotData):
     @classmethod
     def from_bag(cls, path, topic, camera_info_topic=None, time_range=None, time_range_relative=False,
                  time_tol=.1, causal=False, t0=None, compressed=True, color_space=None,
-                 compressed_rvl=False, stride=1, ignore_ros_time=False, ros_distro=None):
+                 compressed_rvl=False, stride=1, ignore_ros_time=False, ros_distro=None,
+                 times=None, times_window=.5):
         """
         Creates ImgData object from bag file
 
@@ -126,7 +127,27 @@ class ImgData(RobotData):
                 keeps every 3rd frame. Useful for reducing memory usage. Defaults to 1.
             ros_distro (str, optional): ROS2 distribution for typestore selection.
                 Options: 'foxy', 'humble', 'jazzy'. Defaults to None.
+            times (list, optional): Header times [s] of the images to load. For each, the image
+                with the closest header stamp within time_tol is kept (requested times with no
+                image that close are skipped, and an image closest to several requested times is
+                kept once). Only messages recorded within times_window of each requested time
+                are read, so a few images can be loaded quickly from a large bag. Cannot be
+                combined with time_range, stride or ignore_ros_time. Defaults to None.
+            times_window (float, optional): Half-width [s] of the bag recording-time window
+                searched around each of times; must cover the delay between header stamps and
+                recording times. Defaults to .5.
         """
+        if times is not None:
+            assert time_range is None and stride == 1 and not ignore_ros_time, \
+                "times cannot be combined with time_range, stride or ignore_ros_time"
+            img_data = cls(
+                *cls._msgs_near_times(path, topic, times, time_tol, times_window, ros_distro),
+                data_type='bag', data_path=path, time_tol=time_tol, causal=causal, t0=t0,
+                compressed=compressed, color_space=color_space, compressed_rvl=compressed_rvl)
+            if camera_info_topic is not None:
+                img_data.extract_params(camera_info_topic)
+            return img_data
+
         if time_range is not None:
             assert time_range[0] < time_range[1], "time_range must be given in incrementing order"
 
@@ -177,6 +198,34 @@ class ImgData(RobotData):
         if camera_info_topic is not None:
             img_data.extract_params(camera_info_topic)
         return img_data
+
+    @classmethod
+    def _msgs_near_times(cls, path, topic, times, time_tol, times_window, ros_distro):
+        """
+        (sorted header times, messages) of the images closest to each requested time, reading
+        only messages recorded within times_window of each requested time.
+        """
+        typestore = cls.distro_to_typestore(ros_distro)
+        found = {}
+        with AnyReader([Path(path)], default_typestore=typestore) as reader:
+            connections = [x for x in reader.connections if x.topic == topic]
+            if len(connections) == 0:
+                raise MsgNotFound(topic, path)
+            for t in np.unique(np.asarray(times, dtype=float)):
+                best = None
+                for connection, _, rawdata in iter_raw_messages(
+                    reader, connections, start=int((t - times_window) * 1e9),
+                    stop=int((t + times_window) * 1e9)
+                ):
+                    msg = reader.deserialize(rawdata, connection.msgtype)
+                    stamp = (msg.header.stamp.sec, msg.header.stamp.nanosec)
+                    dt = abs(stamp[0] + stamp[1] * 1e-9 - t)
+                    if dt <= time_tol and (best is None or dt < best[0]):
+                        best = (dt, stamp, msg)
+                if best is not None:
+                    found[best[1]] = best[2]
+        stamps = sorted(found)
+        return [sec + nanosec * 1e-9 for sec, nanosec in stamps], [found[s] for s in stamps]
 
     @classmethod
     def from_kitti(cls, path, kitti_type, kitti_sequence='00', time_range=None, time_tol=.1, causal=False, 
