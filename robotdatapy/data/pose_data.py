@@ -1216,4 +1216,9 @@ class PoseData(RobotData):
                                                  transform_msg.transform.rotation.y,
                                                  transform_msg.transform.rotation.z,
                                                  transform_msg.transform.rotation.w])
+        # tf messages are not always recorded in header stamp order (and may be repeated): sort
+        # by stamp and keep one pose per stamp
+        times, unique_idx = np.unique(times, return_index=True)
+        positions = np.array(positions).reshape(-1, 3)[unique_idx]
+        orientations = np.array(orientations).reshape(-1, 4)[unique_idx]
         return cls(times, positions, orientations, **kwargs)
