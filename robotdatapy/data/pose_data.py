@@ -26,11 +26,14 @@ import utm
 import cv2
 import evo
 import csv
+import difflib
+import warnings
 import yaml
 from typing import List, Tuple
 
 from robotdatapy.bag_reader import iter_raw_messages
 from robotdatapy.data.robot_data import RobotData
+from robotdatapy.ros_msg_convert import transform_msg_2_transform
 
 DEFAULT_GT_OPTIONS = {
     'cols': {
@@ -49,9 +52,28 @@ DEFAULT_GT_OPTIONS = {
 }
 KIMERA_MULTI_GT_CSV_OPTIONS = DEFAULT_GT_OPTIONS
 
+KITTI_ODOM_TO_RAW = {
+    '00': ('2011_10_03', '0027', 0, 4540),
+    '01': ('2011_10_03', '0042', 0, 1100),
+    '02': ('2011_10_03', '0034', 0, 4660),
+    '03': ('2011_09_26', '0067', 0, 800),
+    '04': ('2011_09_30', '0016', 0, 270),
+    '05': ('2011_09_30', '0018', 0, 2760),
+    '06': ('2011_09_30', '0020', 0, 1100),
+    '07': ('2011_09_30', '0027', 0, 1100),
+    '08': ('2011_09_30', '0028', 1100, 5170),
+    '09': ('2011_09_30', '0033', 0, 1590),
+    '10': ('2011_09_30', '0034', 0, 1200),
+}
 
 # margin (seconds) around a time range when reading dynamic tf messages
 TF_TIME_RANGE_MARGIN_S = 1.0
+
+# keys of a T_premultiply / T_postmultiply given as a lookup in a bag's TF (see
+# PoseData.resolve_transform_lookups)
+TRANSFORM_LOOKUP_KEYS = ('parent_frame', 'child_frame', 'path', 'tf_topic_namespace', 'allow_tf_topic')
+# pose data types read from a bag, whose transform lookups default to that bag
+BAG_POSE_DATA_TYPES = ('bag', 'bag_tf')
 
 
 def tf_topics(tf_topic_namespace: str = None) -> Tuple[str, str]:
@@ -67,21 +89,6 @@ def tf_topics(tf_topic_namespace: str = None) -> Tuple[str, str]:
     """
     prefix = f"/{tf_topic_namespace.strip('/')}" if tf_topic_namespace else ""
     return f"{prefix}/tf", f"{prefix}/tf_static"
-
-
-KITTI_ODOM_TO_RAW = {
-    '00': ('2011_10_03', '0027', 0, 4540),
-    '01': ('2011_10_03', '0042', 0, 1100),
-    '02': ('2011_10_03', '0034', 0, 4660),
-    '03': ('2011_09_26', '0067', 0, 800),
-    '04': ('2011_09_30', '0016', 0, 270),
-    '05': ('2011_09_30', '0018', 0, 2760),
-    '06': ('2011_09_30', '0020', 0, 1100),
-    '07': ('2011_09_30', '0027', 0, 1100),
-    '08': ('2011_09_30', '0028', 1100, 5170),
-    '09': ('2011_09_30', '0033', 0, 1590),
-    '10': ('2011_09_30', '0034', 0, 1200),
-}
 
 class PoseData(RobotData):
     """
@@ -150,13 +157,16 @@ class PoseData(RobotData):
         Args:
             pose_data_dict (dict): Dictionary with key 'type' and other kwargs
                 depending on the type. Type can be 'bag', 'bag_tf', 'csv', or 'kitti'.
+                T_premultiply and T_postmultiply can be 4x4 matrices or lookups in a bag's TF
+                (see resolve_transform_lookups).
 
         Raises:
-            ValueError: ValueError if invalid type
+            ValueError: ValueError if invalid type, or if a transform lookup fails
 
         Returns:
             PoseData: PoseData object.
         """
+        pose_data_dict = cls.resolve_transform_lookups(pose_data_dict)
         if pose_data_dict['type'] == 'bag':
             return cls.from_bag(**{k: v for k, v in pose_data_dict.items() if k != 'type'})
         elif pose_data_dict['type'] == 'bag_tf':
@@ -403,7 +413,7 @@ class PoseData(RobotData):
 
         while frame_chain[-1] != parent_frame:
             if frame_chain[-1] not in tf_tree:
-                assert False, f"parent_frame {parent_frame} not found in bag file {path}"
+                raise ValueError(f"parent_frame {parent_frame} not found in bag file {path}")
             new_parent = frame_chain[-1]
             frame_chain.append(tf_tree[new_parent][1])
             tf_types.append(tf_tree[new_parent][0])
@@ -417,7 +427,7 @@ class PoseData(RobotData):
                         if k not in ('T_premultiply', 'T_postmultiply')}
         for joint_i in range(len(tf_types)):
             if tf_types[joint_i] == 'tf_static':
-                T_parent_child.append(cls.static_tf_from_bag(path,
+                T_parent_child.append(cls.static_transform_from_bag(path,
                     frame_chain[joint_i], frame_chain[joint_i+1], ros_distro=ros_distro,
                     tf_topic_namespace=tf_topic_namespace))
             elif tf_types[joint_i] == 'tf':
@@ -425,14 +435,15 @@ class PoseData(RobotData):
                     frame_chain[joint_i], frame_chain[joint_i+1], ros_distro=ros_distro,
                     tf_topic_namespace=tf_topic_namespace, time_range=time_range, **joint_kwargs))
             else:
-                assert False, "invalid tf type"
+                raise ValueError("invalid tf type")
 
         times = []
         for joint_i in range(len(tf_types)-1, -1, -1):
             if tf_types[joint_i] == 'tf':
                 times = T_parent_child[joint_i].times
                 break
-        assert len(times) > 0, "no times found"
+        if len(times) == 0:
+            raise ValueError("no times found")
 
         # trim to time_range: the dynamic joints are read with a margin around it so that poses
         # can be interpolated at its ends (see _from_bag_single_tf_joint)
@@ -447,7 +458,7 @@ class PoseData(RobotData):
                 elif tf_types[joint_i] == 'tf':
                     T = T @ T_parent_child[joint_i].pose(t)
                 else:
-                    assert False, "invalid tf type"
+                    raise ValueError("invalid tf type")
             poses.append(T)
 
         return cls.from_times_and_poses(times, poses, **kwargs)
@@ -596,6 +607,56 @@ class PoseData(RobotData):
         positions = data[:,1:4]
         orientations = data[:,4:]
         return cls(times, positions, orientations, **kwargs)
+    
+    @classmethod
+    def resolve_transform_lookups(cls, pose_data_dict):
+        """
+        Returns a copy of a pose data dict (see from_dict) with its T_premultiply and
+        T_postmultiply as 4x4 arrays. Each can be given as a matrix (nested or flat list or
+        array), or as a lookup in a bag's TF (see static_transform_from_bag):
+
+            T_postmultiply:
+                parent_frame: robot/body
+                child_frame: robot/camera_optical_frame
+                path: /path/to/bag         # optional for 'bag' and 'bag_tf' pose data: its own bag
+                tf_topic_namespace: robot  # optional: read /robot/tf and /robot/tf_static
+                allow_tf_topic: true       # optional: also use links on /tf (default: only /tf_static)
+
+        Args:
+            pose_data_dict (dict): pose data dict, as passed to from_dict
+
+        Raises:
+            ValueError: if a lookup is malformed or fails
+
+        Returns:
+            dict: copy of pose_data_dict with T_premultiply / T_postmultiply resolved
+        """
+        resolved = dict(pose_data_dict)
+        default_path = (pose_data_dict.get('path')
+                        if pose_data_dict.get('type') in BAG_POSE_DATA_TYPES else None)
+        for key in ('T_premultiply', 'T_postmultiply'):
+            value = resolved.get(key)
+            if value is None:
+                continue
+            if not isinstance(value, dict):
+                resolved[key] = np.asarray(value, dtype=float).reshape((4, 4))
+                continue
+            unknown = sorted(set(value) - set(TRANSFORM_LOOKUP_KEYS))
+            if unknown:
+                raise ValueError(f"{key} lookup {value} has unknown keys {unknown} "
+                                    f"(allowed: {', '.join(TRANSFORM_LOOKUP_KEYS)})")
+            missing = [k for k in ('parent_frame', 'child_frame') if k not in value]
+            if missing:
+                raise ValueError(f"{key} lookup {value} is missing {', '.join(missing)}")
+            path = value.get('path', default_path)
+            if path is None:
+                raise ValueError(f"{key} lookup {value} needs a path ('{pose_data_dict.get('type')}' "
+                                    "pose data is not read from a bag)")
+            resolved[key] = cls.static_transform_from_bag(
+                path, value['parent_frame'], value['child_frame'],
+                allow_tf_topic=bool(value.get('allow_tf_topic', False)),
+                tf_topic_namespace=value.get('tf_topic_namespace'))
+        return resolved
 
     def position(self, t: float):
         """
@@ -993,49 +1054,105 @@ class PoseData(RobotData):
             writer.writerows(data)
 
     @classmethod
-    def any_static_tf_from_bag(
-            cls, path: str, parent_frame: str, child_frame: str,
-            ros_distro=None, tf_topic_namespace=None
-        ):
+    def static_transform_from_bag(
+            cls, path: str, parent_frame: str, child_frame: str, allow_tf_topic=False,
+            tf_topic_namespace=None, ros_distro=None
+        ) -> np.ndarray:
         """
-        Extracts a static transform from a ROS bag file. Differs from static_tf_from_bag in that
-        the parent need not be ancestor of the child in the tf tree. Transform is returned as T^parent_child,
-        where T is a 4x4 rigid body transform and expresses the pose of the child in the parent frame,
-        which is equivalent to the transformation from the child frame to the parent frame.
+        Looks up a transform that does not change, T^parent_child, in a ROS bag's TF tree: the
+        pose of the child in the parent frame, which is equivalent to the transformation from
+        the child frame to the parent frame. The two frames can be any two frames of one TF
+        tree (parent_frame need not be an ancestor of child_frame).
+
+        If allow_tf_topic is not set True, only /tf_static is used: every link between the
+        two frames must be on /tf_static (/tf is read only to name, in the error, links that
+        are on it). If it is True, links on /tf are used too, each taken from its first message
+        in the bag. Set it only for links that do not move (e.g., a sensor mount published on
+        /tf); nothing checks that they don't. /tf is read only as far as the lookup needs.
 
         Args:
+            path (str): ROS bag file path
             parent_frame (str): parent frame
             child_frame (str): child frame
+            allow_tf_topic (bool, optional): Also use links on /tf, taken from their first
+                message. Defaults to False (only /tf_static).
+            tf_topic_namespace (str, optional): Read /<tf_topic_namespace>/tf and
+                /<tf_topic_namespace>/tf_static instead of /tf and /tf_static. Defaults to None.
             ros_distro (str, optional): ROS2 distribution for typestore selection.
                 Options: 'foxy', 'humble', 'jazzy'. Defaults to None.
-            tf_topic_namespace (str, optional): Read /<tf_topic_namespace>/tf_static instead of
-                /tf_static. Defaults to None.
+
+        Raises:
+            ValueError: if a frame is not in the bag's TF, the frames are in different TF
+                trees, or a link between them is on /tf and allow_tf_topic is False
 
         Returns:
-            np.array, shape(4,4): static transform
+            np.array, shape(4,4): T^parent_child
         """
-        tf_tree = cls.static_tf_dict_from_bag(path, ros_distro=ros_distro, tf_topic_namespace=tf_topic_namespace)
+        if parent_frame == child_frame:
+            return np.eye(4)
+        typestore = cls.distro_to_typestore(ros_distro)
+        tf_topic, tf_static_topic = tf_topics(tf_topic_namespace)
+        with AnyReader([Path(os.path.expanduser(os.path.expandvars(path)))], default_typestore=typestore) as reader:
+            if not {tf_topic, tf_static_topic} & {x.topic for x in reader.connections}:
+                raise ValueError(f"neither {tf_static_topic} nor {tf_topic} is in bag file {path}")
+            static_links = cls._tf_links(reader, tf_static_topic)
+            # the first /tf message of each link, read only as far as the lookup needs
+            tf_links = {}
+            tf_msgs = cls._iter_tf_transforms(reader, tf_topic)
 
-        tf_roots = []
-        for _, (parent_frame_id, _) in tf_tree.items():
-            if parent_frame_id not in tf_tree:
-                tf_roots.append(parent_frame_id)
+            def link(frame):
+                """(parent frame, transform msg, whether it is on /tf) of a frame, or None"""
+                if frame in static_links:
+                    return static_links[frame] + (False,)
+                if frame in tf_links:
+                    return tf_links[frame] + (True,)
+                return None
 
-        assert len(tf_roots) > 0, f'tf_static tree has no root in bag file {path}'
-
-        for tf_root in tf_roots:
+            # walk up the tree from both frames until the walks meet, through links already
+            # known before reading more of /tf
+            walks = ([child_frame], [parent_frame])
             try:
-                T_root_f1 = PoseData.static_tf_from_bag(path, tf_root, parent_frame, tf_tree=tf_tree, ros_distro=ros_distro) \
-                            if parent_frame != tf_root else np.eye(4)
-                T_root_f2 = PoseData.static_tf_from_bag(path, tf_root, child_frame, tf_tree=tf_tree, ros_distro=ros_distro) \
-                            if child_frame != tf_root else np.eye(4)
+                while not set(walks[0]) & set(walks[1]):
+                    i = next((i for i in (0, 1) if link(walks[i][-1]) is not None), None)
+                    if i is None:
+                        # read /tf until either walk can go on
+                        tips = {walks[0][-1], walks[1][-1]}
+                        for msg in tf_msgs:
+                            tf_links.setdefault(msg.child_frame_id, (msg.header.frame_id, msg.transform))
+                            if msg.child_frame_id in tips:
+                                break
+                        else:
+                            # all of /tf has been read: both walks are at roots of the TF
+                            links = {c: p for c, (p, _) in tf_links.items()}
+                            links.update({c: p for c, (p, _) in static_links.items()})
+                            raise ValueError(cls._transform_lookup_error(
+                                path, parent_frame, child_frame, links))
+                        continue
+                    parent = link(walks[i][-1])[0]
+                    if parent in walks[i]:
+                        raise ValueError(f"TF tree of bag file {path} has a cycle through {parent}")
+                    walks[i].append(parent)
+            finally:
+                tf_msgs.close()
 
-                return np.linalg.inv(T_root_f1) @ T_root_f2
-            except:
-                continue
-
-        assert False, f'transform lookup from {parent_frame} to {child_frame} failed'
-
+        # T^common_child and T^common_parent, where common is the frame where the walks meet
+        common = (set(walks[0]) & set(walks[1])).pop()
+        T_common = []
+        on_tf_topic = []
+        for walk in walks:
+            T = np.eye(4)
+            for frame in reversed(walk[:walk.index(common)]):
+                parent, transform, is_on_tf_topic = link(frame)
+                T = T @ transform_msg_2_transform(transform)
+                if is_on_tf_topic:
+                    on_tf_topic.append(f"{parent} -> {frame}")
+            T_common.append(T)
+        if on_tf_topic and not allow_tf_topic:
+            raise ValueError(
+                f"{parent_frame} -> {child_frame} in bag file {path} needs links on {tf_topic}: "
+                f"{', '.join(on_tf_topic)}. Only {tf_static_topic} is used unless allow_tf_topic "
+                "is set (if the links do not move, set it to use their first messages).")
+        return np.linalg.inv(T_common[1]) @ T_common[0]
 
     @classmethod
     def static_tf_from_bag(
@@ -1043,54 +1160,86 @@ class PoseData(RobotData):
             ros_distro=None, tf_topic_namespace=None
         ):
         """
-        Extracts a static transform from a ROS bag file. Transform is returned as T^parent_child,
-        where T is a 4x4 rigid body transform and expresses the pose of the child in the parent frame,
-        which is equivalent to the transformation from the child frame to the parent frame.
+        Deprecated: use static_transform_from_bag (tf_tree is ignored, with a warning; the bag
+        is read).
+        """
+        warnings.warn("static_tf_from_bag is deprecated. Use static_transform_from_bag instead.",
+                      DeprecationWarning, stacklevel=2)
+        if tf_tree is not None:
+            warnings.warn("static_tf_from_bag no longer uses tf_tree: the transform is read "
+                          f"from bag file {path}.", stacklevel=2)
+        return cls.static_transform_from_bag(path, parent_frame, child_frame,
+                                             tf_topic_namespace=tf_topic_namespace,
+                                             ros_distro=ros_distro)
+
+    @classmethod
+    def any_static_tf_from_bag(
+            cls, path: str, parent_frame: str, child_frame: str,
+            ros_distro=None, tf_topic_namespace=None
+        ):
+        """
+        Deprecated: use static_transform_from_bag.
+        """
+        warnings.warn("any_static_tf_from_bag is deprecated. Use static_transform_from_bag instead.",
+                      DeprecationWarning, stacklevel=2)
+        return cls.static_transform_from_bag(path, parent_frame, child_frame,
+                                             tf_topic_namespace=tf_topic_namespace,
+                                             ros_distro=ros_distro)
+
+    @staticmethod
+    def _iter_tf_transforms(reader, topic):
+        """
+        Yields the TransformStamped messages on a TF topic in record order (none if the bag
+        does not have the topic), skipping transforms from a frame to itself.
+        """
+        connections = [x for x in reader.connections if x.topic == topic]
+        if len(connections) == 0:
+            # (iter_raw_messages would read every topic)
+            return
+        for (connection, timestamp, rawdata) in iter_raw_messages(reader, connections):
+            msg = reader.deserialize(rawdata, connection.msgtype)
+            if type(msg).__name__ == 'tf2_msgs__msg__TFMessage':
+                for transform_msg in msg.transforms:
+                    if transform_msg.header.frame_id != transform_msg.child_frame_id:
+                        yield transform_msg
+
+    @classmethod
+    def _tf_links(cls, reader, topic):
+        """
+        child frame -> (parent frame, transform msg) of every link on a TF topic (the last
+        message of a link wins).
+        """
+        return {msg.child_frame_id: (msg.header.frame_id, msg.transform)
+                for msg in cls._iter_tf_transforms(reader, topic)}
+
+    @staticmethod
+    def _transform_lookup_error(path, parent_frame, child_frame, links):
+        """
+        Message for a transform lookup between frames that are not in one TF tree.
 
         Args:
-            parent_frame (str): parent frame
-            child_frame (str): child frame
-            tf_tree (dict, optional): Pre-computed static transform dictionary. Defaults to None.
-            ros_distro (str, optional): ROS2 distribution for typestore selection.
-                Options: 'foxy', 'humble', 'jazzy'. Defaults to None.
-            tf_topic_namespace (str, optional): Read /<tf_topic_namespace>/tf_static instead of
-                /tf_static (if tf_tree is not given). Defaults to None.
-
-        Returns:
-            np.array, shape(4,4): static transform
+            links (dict): child frame -> parent frame of every link in the bag's TF
         """
-        if tf_tree is None:
-            tf_tree = cls.static_tf_dict_from_bag(
-                path, ros_distro=ros_distro, tf_topic_namespace=tf_topic_namespace
-            )
+        frames = set(links) | set(links.values())
 
-        if child_frame not in tf_tree:
-            assert False, f"child_frame {child_frame} not found in bag file {path}"
+        def not_found(name, role):
+            msg = f"{role} {name} not found in the TF of bag file {path}"
+            close = difflib.get_close_matches(name, sorted(frames), n=3)
+            return msg + (f" (did you mean {', '.join(close)}?)" if close else "")
 
-        # compute transform by traversing up the tree from the child frame to the parent frame
-        # T_parent_child = T_parent_child1 * T_child1_child2 * ... * T_childN_child
-        T_chain = []
-        child = child_frame
-        while child != parent_frame:
-            if child not in tf_tree:
-                assert False, f"parent_frame {parent_frame} not found in bag file {path}"
-            parent, transform = tf_tree[child]
-            Ti = np.eye(4)
-            Ti[:3,:3] = Rot.from_quat([transform.rotation.x, transform.rotation.y,
-                                      transform.rotation.z, transform.rotation.w]).as_matrix()
-            Ti[:3,3] = [transform.translation.x, transform.translation.y, transform.translation.z]
-            # transform msg is T_child_parent, the pose of the parent in the child frame or the
-            # transform from parent to child we want in the form T_parent_child so invert
-            # actually it seems like this is not true (ROS documentation is a bit confusing)
-            # Ti = np.linalg.inv(Ti)
-            T_chain.insert(0, Ti)
-            child = parent
+        def root(frame):
+            chain = [frame]
+            while chain[-1] in links and links[chain[-1]] not in chain:
+                chain.append(links[chain[-1]])
+            return chain[-1]
 
-        T = np.eye(4)
-        for Ti in T_chain:
-            T = T @ Ti
-
-        return T
+        if child_frame not in frames:
+            return not_found(child_frame, "child_frame")
+        if parent_frame not in frames:
+            return not_found(parent_frame, "parent_frame")
+        return (f"parent_frame {parent_frame} and child_frame {child_frame} are in different TF "
+                f"trees of bag file {path} (with roots {root(parent_frame)} and "
+                f"{root(child_frame)})")
 
     @classmethod
     def static_tf_dict_from_bag(cls, path: str, ros_distro=None, tf_topic_namespace=None):
@@ -1108,21 +1257,11 @@ class PoseData(RobotData):
             dict: Static transform dictionary
         """
         typestore = cls.distro_to_typestore(ros_distro)
-        tf_tree = {}
         with AnyReader([Path(os.path.expanduser(os.path.expandvars(path)))], default_typestore=typestore) as reader:
             _, tf_static_topic = tf_topics(tf_topic_namespace)
-            connections = [x for x in reader.connections if x.topic == tf_static_topic]
-            if len(connections) == 0:
-                assert False, f"topic {tf_static_topic} not found in bag file {path}"
-            for (connection, timestamp, rawdata) in iter_raw_messages(reader, connections):
-                msg = reader.deserialize(rawdata, connection.msgtype)
-                if type(msg).__name__ == 'tf2_msgs__msg__TFMessage':
-                    for transform_msg in msg.transforms:
-                        # ignore a transform from a frame to itself
-                        if transform_msg.header.frame_id == transform_msg.child_frame_id:
-                            continue
-                        tf_tree[transform_msg.child_frame_id] = (transform_msg.header.frame_id, transform_msg.transform)
-        return tf_tree
+            if tf_static_topic not in {x.topic for x in reader.connections}:
+                raise ValueError(f"topic {tf_static_topic} not found in bag file {path}")
+            return cls._tf_links(reader, tf_static_topic)
 
     @classmethod
     def _tf_tree_from_bag(cls, path: str, ros_distro=None, tf_topic_namespace=None):
@@ -1202,7 +1341,7 @@ class PoseData(RobotData):
             tf_topic, _ = tf_topics(tf_topic_namespace)
             connections = [x for x in reader.connections if x.topic == tf_topic]
             if len(connections) == 0:
-                assert False, f"topic {tf_topic} not found in bag file {path}"
+                raise ValueError(f"topic {tf_topic} not found in bag file {path}")
             for (connection, timestamp, rawdata) in iter_raw_messages(reader, connections, start=start, stop=stop):
                 msg = reader.deserialize(rawdata, connection.msgtype)
                 if type(msg).__name__ == 'tf2_msgs__msg__TFMessage':
