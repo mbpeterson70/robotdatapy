@@ -15,6 +15,19 @@ def pose_msg_2_transform(pose_msg):
     T[:3,3] = position
     return T
 
+# geometry_msgs/Transform (e.g., TransformStamped.transform, which is T_parent_child)
+def transform_msg_2_quat(transform_msg):
+    return np.array([transform_msg.rotation.x, transform_msg.rotation.y, transform_msg.rotation.z, transform_msg.rotation.w])
+
+def transform_msg_2_translation(transform_msg):
+    return np.array([transform_msg.translation.x, transform_msg.translation.y, transform_msg.translation.z])
+
+def transform_msg_2_transform(transform_msg):
+    T = np.eye(4)
+    T[:3,:3] = Rot.from_quat(transform_msg_2_quat(transform_msg)).as_matrix()
+    T[:3,3] = transform_msg_2_translation(transform_msg)
+    return T
+
 def stamp_2_float(stamp):
     return stamp.sec + stamp.nanosec*1e-9
 
